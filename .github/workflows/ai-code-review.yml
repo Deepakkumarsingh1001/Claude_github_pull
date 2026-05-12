@@ -10,14 +10,25 @@ jobs:
     permissions:
       contents: read
       pull-requests: write
-      models: read
+      id-token: write
     steps:
       - name: Checkout PR
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
+      - name: Authenticate to Google Cloud (WIF)
+        id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+
+      - name: Set up gcloud
+        uses: google-github-actions/setup-gcloud@v2
+
       - name: Build review prompt
+        id: prompt
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
@@ -26,44 +37,73 @@ jobs:
           DIFF=$(gh pr diff "$PR_NUMBER")
           if [ -z "$DIFF" ]; then
             echo "Empty diff, skipping review."
-            echo "skip=1" >> "$GITHUB_ENV"
+            echo "skip=1" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          MAX_CHARS=80000
+          MAX_CHARS=120000
           if [ "${#DIFF}" -gt "$MAX_CHARS" ]; then
             DIFF="${DIFF:0:$MAX_CHARS}
           [diff truncated at $MAX_CHARS characters]"
           fi
-          {
-            echo "Review the following pull request diff. Provide concise, actionable feedback focused on bugs and correctness, security, performance, readability, and missing tests or edge cases. Reference specific files and line numbers where possible. Use markdown. If the change looks fine overall, say so briefly instead of inventing nits."
-            echo
-            echo '```diff'
-            echo "$DIFF"
-            echo '```'
-          } > "${RUNNER_TEMP}/prompt.txt"
+          INSTRUCTIONS="You are a senior code reviewer. Review the following pull request diff and provide concise, actionable feedback. Focus on bugs and correctness, security vulnerabilities, performance concerns, readability and naming, and missing tests or edge cases. Reference specific files and line numbers where possible. Use markdown. If the change looks fine overall, say so briefly instead of inventing nits."
+          PROMPT="${INSTRUCTIONS}
 
-      - name: Run GitHub Models inference
-        if: env.skip != '1'
+          Diff:
+          \`\`\`diff
+          ${DIFF}
+          \`\`\`"
+          jq -n --arg p "$PROMPT" '{contents:[{role:"user",parts:[{text:$p}]}]}' > "${RUNNER_TEMP}/payload.json"
+
+      - name: Call Vertex AI
+        if: steps.prompt.outputs.skip != '1'
         id: review
-        uses: actions/ai-inference@v1
-        with:
-          model: microsoft/Phi-3.5-mini-instruct
-          system-prompt: You are a senior code reviewer. Be concise and specific.
-          prompt-file: ${{ runner.temp }}/prompt.txt
-          max-tokens: 1500
+        env:
+          REGION: ${{ secrets.GCP_VERTEX_REGION }}
+          SERVICE_ACCOUNT: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+        run: |
+          set -euo pipefail
+          PROJECT=$(printf '%s' "$SERVICE_ACCOUNT" | sed -E 's/.*@([^.]+)\.iam\.gserviceaccount\.com.*/\1/')
+          if [ -z "$PROJECT" ] || [ "$PROJECT" = "$SERVICE_ACCOUNT" ]; then
+            echo "::error::Could not derive project ID from service account email '$SERVICE_ACCOUNT'."
+            exit 1
+          fi
+          ACCESS_TOKEN=$(gcloud auth print-access-token)
+          URL="https://${REGION}-aiplatform.googleapis.com/v1/projects/${PROJECT}/locations/${REGION}/publishers/google/models/gemini-2.5-flash:generateContent"
+          HTTP_CODE=$(curl -sS -o "${RUNNER_TEMP}/response.json" -w '%{http_code}' -X POST \
+            -H "Authorization: Bearer $ACCESS_TOKEN" \
+            -H "Content-Type: application/json" \
+            "$URL" \
+            -d @"${RUNNER_TEMP}/payload.json")
+          if [ "$HTTP_CODE" != "200" ]; then
+            echo "::error::Vertex AI returned HTTP $HTTP_CODE"
+            cat "${RUNNER_TEMP}/response.json"
+            exit 1
+          fi
+          REVIEW=$(jq -r '.candidates[0].content.parts[0].text // empty' "${RUNNER_TEMP}/response.json")
+          if [ -z "$REVIEW" ]; then
+            echo "::error::Vertex AI returned no content. Raw response:"
+            cat "${RUNNER_TEMP}/response.json"
+            exit 1
+          fi
+          {
+            echo 'review<<__GHA_EOF__'
+            printf '%s' "$REVIEW"
+            echo
+            echo '__GHA_EOF__'
+          } >> "$GITHUB_OUTPUT"
 
       - name: Post review comment
-        if: env.skip != '1' && steps.review.outputs.response != ''
+        if: steps.prompt.outputs.skip != '1' && steps.review.outputs.review != ''
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           REPO: ${{ github.repository }}
-          REVIEW: ${{ steps.review.outputs.response }}
+          REVIEW: ${{ steps.review.outputs.review }}
         run: |
-          BODY="### AI Code Review (GitHub Models)
+          BODY="### AI Code Review (Vertex AI)
 
           ${REVIEW}
 
           ---
-          _Generated by \`microsoft/Phi-3.5-mini-instruct\` via GitHub Models. No external API keys used._"
+          _Generated by \`gemini-2.5-flash\` via Vertex AI using Workload Identity Federation. No external API keys used in the call._"
           gh pr comment "$PR_NUMBER" --repo "$REPO" --body "$BODY"
